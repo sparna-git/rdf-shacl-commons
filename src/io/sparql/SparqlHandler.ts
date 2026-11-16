@@ -174,21 +174,51 @@ export class MultipleEndpointSparqlHandler implements SparqlHandlerIfc {
         errorCallback?:(error: any) => void
     ):void {
 
-        const promises:Promise<{}>[] = [];
-        for(const i in this.catalog.getServices()) {
-            let fetcher = new EndpointSparqlHandler(this.urlFetcher, this.catalog.getServices()[i]?.getEndpointURL());
+        // ASK : the first endpoint answering true gives the answer, without waiting for the others
+        let askAnswered = false;
+
+        const promises:Promise<any>[] = [];
+        for(const service of this.catalog.getServices()) {
+            let fetcher = new EndpointSparqlHandler(this.urlFetcher, service.getEndpointURL());
 
             promises[promises.length] = new Promise((resolve, reject) => {
                 fetcher.executeSparql(
                     sparql,
-                    (data: any) =>{resolve({ endpoint: this.catalog.getServices()[i], sparqlResult: data })},
+                    (data: any) =>{
+                        if(data?.boolean === true && !askAnswered) {
+                            askAnswered = true;
+                            callback(data);
+                        }
+                        resolve({ endpoint: service, sparqlResult: data })
+                    },
                     (error: any)=>{reject(error)}
                 )
-            });         
+            });
         }
 
-        // then wait for all Promises        
-        Promise.all(promises).then((values:any[]) => {
+        // then wait for every endpoint, failing ones included
+        Promise.allSettled(promises).then((outcomes) => {
+          const values:any[] = [];
+          const errors:any[] = [];
+          for (const o of outcomes) {
+            if (o.status === "fulfilled") values.push(o.value);
+            else errors.push(o.reason);
+          }
+
+          // an ASK result has a "boolean" and no "results" section
+          if (values.some(v => typeof v.sparqlResult.boolean === "boolean")) {
+            if (askAnswered) return;
+            // false only if every endpoint said so : a failing one could have said true
+            if (errors.length == 0) callback({ head: {}, boolean: false });
+            else if (errorCallback) errorCallback(errors[0]);
+            return;
+          }
+
+          if (errors.length > 0) {
+            if (errorCallback) errorCallback(errors[0]);
+            return;
+          }
+
           let finalResult:any = {};
           
           // copy the same head as first result, with an extra "endpoint" column
@@ -220,7 +250,6 @@ export class MultipleEndpointSparqlHandler implements SparqlHandlerIfc {
             );
           }
           
-          // TODO : handle errors
           // and then call the callback
           callback(finalResult);
         });        
