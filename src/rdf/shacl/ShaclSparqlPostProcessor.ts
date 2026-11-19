@@ -35,8 +35,8 @@ export class ShaclSparqlPostProcessor {
       .getQuads(null, SH.TARGET_CLASS, null, null)
       .forEach((quad: Quad) => {
         // find it with the full URI
-        var re = new RegExp("<" + quad.subject.value + ">", "g");
-        sparql = sparql.replace(re, "<" + quad.object.value + ">");
+        var re = new RegExp("(rdf:type|a|<http://www\\.w3\\.org/1999/02/22-rdf-syntax-ns#type>) <" + quad.subject.value + ">", "g");
+        sparql = sparql.replace(re, "$1 <" + quad.object.value + ">");
       });
 
     // for each NodeShape that is itself a rdfs:Class ...
