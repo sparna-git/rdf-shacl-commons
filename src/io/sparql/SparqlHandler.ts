@@ -253,9 +253,68 @@ export class MultipleSparqlHandler implements SparqlHandlerIfc {
   }
 }
 
+// Rete engine, loaded by the worker only: same version as the CLI that builds the .rete files
+const RETE_SCRIPT =
+  "https://cdn.jsdelivr.net/npm/rete-graph@0.7.9/dist/rete-graph.min.js";
+
+// Rete reads a file by HTTP ranges only in a worker (sync XHR is forbidden in the page)
+const RETE_WORKER = `
+let graph;
+
+onmessage = async (e) => {
+  const { id, script, url, sparql } = e.data;
+  try {
+    if (!graph) {
+      importScripts(script);
+      graph = rete.open(url);
+    }
+    const g = await graph;
+    const data = toSparqlJson(g, sparql);
+    // temporary: bytes read vs file size
+    console.log("[Rete]", g.stats());
+    postMessage({ id, data });
+  } catch (err) {
+    postMessage({ id, error: String((err && err.message) || err) });
+  }
+};
+
+function toSparqlJson(g, sparql) {
+  let rows;
+  try {
+    rows = g.queryRows(sparql);
+  } catch (e) {
+    // queryRows refuses ASK, query() then returns a boolean
+    const res = g.query(sparql);
+    if (typeof res === "boolean") return { head: {}, boolean: res };
+    throw e;
+  }
+  try {
+    const vars = rows.vars;
+    const bindings = rows.all().map((row) => {
+      const b = {};
+      for (const v of vars) if (row[v]) b[v] = termToJson(row[v]);
+      return b;
+    });
+    return { head: { vars }, results: { bindings } };
+  } finally {
+    rows.free();
+  }
+}
+
+function termToJson(t) {
+  if (t.kind === "iri") return { type: "uri", value: t.value };
+  if (t.kind === "bnode") return { type: "bnode", value: t.value };
+  const j = { type: "literal", value: t.value };
+  if (t.lang) j["xml:lang"] = t.lang;
+  else if (t.datatype && t.datatype !== "http://www.w3.org/2001/XMLSchema#string")
+    j.datatype = t.datatype;
+  return j;
+}
+`;
+
 /**
  * Executes SPARQL queries in the browser, on a .rete file See (https://caviri.github.io/rete/)
- * Needs the rete-graph script in the page, which exposes the global rete
+ * Runs Rete in a worker, the page needs no rete-graph script
  */
 
 export class ReteSparqlHandler implements SparqlHandlerIfc {
@@ -278,6 +337,79 @@ export class ReteSparqlHandler implements SparqlHandlerIfc {
   }
 
   private url: string;
+  // created on the first query, it keeps the graph open
+  private worker?: Worker;
+  // queries waiting for the worker's answer, by id
+  private pending = new Map<
+    number,
+    { ok: (d: any) => void; ko: (e: any) => void }
+  >();
+  private nextId = 0;
+
+  constructor(url: string) {
+    this.url = url;
+  }
+
+  executeSparql(
+    sparql: string,
+    callback: (data: any) => void,
+    errorCallback?: (error: any) => void,
+  ): void {
+    this.run(sparql).then(callback, (e) => {
+      console.error("[Rete error]", e);
+      if (errorCallback) errorCallback(e);
+    });
+  }
+
+  private run(sparql: string): Promise<any> {
+    if (!this.worker) this.worker = this.createWorker();
+    const id = this.nextId++;
+    return new Promise<any>((ok, ko) => {
+      this.pending.set(id, { ok, ko });
+      this.worker!.postMessage({
+        id,
+        sparql,
+        script: RETE_SCRIPT,
+        // the worker cannot resolve a relative URL
+        url: new URL(this.url, document.baseURI).href,
+      });
+    });
+  }
+
+  // same as the console test: a worker built from a string
+  private createWorker(): Worker {
+    const blob = new Blob([RETE_WORKER], { type: "text/javascript" });
+    const worker = new Worker(URL.createObjectURL(blob));
+    worker.onmessage = (e) => {
+      const p = this.pending.get(e.data.id);
+      if (!p) return;
+      this.pending.delete(e.data.id);
+      if (e.data.error) p.ko(new Error(e.data.error));
+      else p.ok(e.data.data);
+    };
+    return worker;
+  }
+}
+
+/**
+ * Other way from the Rete doc: fetch the whole .rete file, then open its bytes in the page.
+ * Not used by the factory. Needs the rete-graph script in the page, which exposes the global rete
+ */
+export class ReteFetchSparqlHandler implements SparqlHandlerIfc {
+  // one handler per .rete file the factory is rebuilt for each query
+  private static handlers = new Map<string, ReteFetchSparqlHandler>();
+
+  // the handler of this file, created on first use
+  static forFile(url: string): ReteFetchSparqlHandler {
+    let handler = ReteFetchSparqlHandler.handlers.get(url);
+    if (!handler) {
+      handler = new ReteFetchSparqlHandler(url);
+      ReteFetchSparqlHandler.handlers.set(url, handler);
+    }
+    return handler;
+  }
+
+  private url: string;
   //loaded rete graph, or undefined if not yet loaded
   private graph?: Promise<any>;
 
@@ -291,10 +423,7 @@ export class ReteSparqlHandler implements SparqlHandlerIfc {
     errorCallback?: (error: any) => void,
   ): void {
     this.getGraph()
-      .then((g) => {
-        const data = this.toSparqlJson(g, sparql);
-        return data;
-      })
+      .then((g) => this.toSparqlJson(g, sparql))
       .then(callback, (e) => {
         console.error("[Rete error]", e);
         if (errorCallback) errorCallback(e);
@@ -319,10 +448,7 @@ export class ReteSparqlHandler implements SparqlHandlerIfc {
           if (!r.ok) throw new Error(r.status + " on " + this.url);
           return r.arrayBuffer();
         })
-        .then((buf) => rete.open(new Uint8Array(buf)))
-        .then((g) => {
-          return g;
-        });
+        .then((buf) => rete.open(new Uint8Array(buf)));
     }
     return this.graph;
   }
